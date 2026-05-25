@@ -1,55 +1,74 @@
-# x3d_model.py - Drop-in replacement for i3d_model.py
-# Loads X3D-M from PyTorchVideo (facebookresearch/pytorchvideo),
-# hooks the global-pool layer to extract 2048-D features.
-#
-# model(batch) signature:
-#   Input : (B, C, 16, 224, 224)  float32, ImageNet mean/std normalised
-#   Output: (B, 2048)             float32
+import os
+from pathlib import Path
 
 import torch
 import torch.nn as nn
+from pytorchvideo.models.hub.x3d import checkpoint_paths
+from pytorchvideo.models.x3d import create_x3d
+
+import config
 
 
-def _ensure_pytorchvideo():
-    try:
-        import pytorchvideo  # noqa: F401
-    except ImportError:
-        import subprocess, sys
-        print("[x3d_model] pytorchvideo not found - installing...")
-        subprocess.check_call([
-            sys.executable, "-m", "pip", "install",
-            "pytorchvideo", "fvcore", "iopath", "--quiet",
-        ])
-        print("[x3d_model] Installation complete.")
+def _resolve_x3d_checkpoint() -> str | None:
+    env_value = os.environ.get("X3D_CHECKPOINT_PATH")
+    candidates = [
+        env_value,
+        str(config.X3D_CHECKPOINT_PATH),
+        str(Path(__file__).resolve().parent / "models" / "X3D_M.pyth"),
+    ]
 
-_ensure_pytorchvideo()
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = Path(candidate)
+        if path.exists():
+            return str(path)
+
+    return None
+
+
+def _build_x3d_m() -> nn.Module:
+    return create_x3d(
+        input_clip_length=16,
+        input_crop_size=224,
+    )
+
+
+def _load_local_checkpoint(model: nn.Module, checkpoint_path: str) -> None:
+    checkpoint = torch.load(checkpoint_path, map_location="cpu")
+    state_dict = checkpoint["model_state"] if isinstance(checkpoint, dict) and "model_state" in checkpoint else checkpoint
+    model.load_state_dict(state_dict)
 
 
 class X3DFeatureExtractor(nn.Module):
     """
     Wraps X3D-M so that forward() returns (B, 2048) feature vectors
     instead of class logits.
-
-    Architecture:
-        blocks[0]   : stem
-        blocks[1-4] : residual stages
-        blocks[5]   : head (pool + dropout + linear)
-                      we replace the linear with Identity to get 2048-D output
     """
 
-    def __init__(self, device='cuda'):
+    def __init__(self, device: str = "cuda"):
         super().__init__()
         self.device = device
 
-        print("[x3d_model] Loading X3D-M weights from torch.hub...")
-        model = torch.hub.load(
-            "facebookresearch/pytorchvideo",
-            "x3d_m",
-            pretrained=True,
-        )
+        checkpoint_path = _resolve_x3d_checkpoint()
+        allow_remote = os.environ.get("ALLOW_X3D_REMOTE_DOWNLOAD", "false").lower() == "true"
 
-        # Remove the final classification linear from the head
-        # so the model outputs the 2048-D pooled vector instead of logits.
+        if checkpoint_path:
+            print(f"[x3d_model] Loading X3D-M weights from local checkpoint: {checkpoint_path}")
+            model = _build_x3d_m()
+            _load_local_checkpoint(model, checkpoint_path)
+        elif allow_remote:
+            from pytorchvideo.models.hub.x3d import x3d_m
+
+            print(f"[x3d_model] Local checkpoint not found. Downloading from {checkpoint_paths['x3d_m']}")
+            model = x3d_m(pretrained=True, progress=False)
+        else:
+            raise FileNotFoundError(
+                "X3D-M weights not found. Add a local checkpoint at "
+                f"'{config.X3D_CHECKPOINT_PATH}' or set X3D_CHECKPOINT_PATH. "
+                "If you want the old download behavior, set ALLOW_X3D_REMOTE_DOWNLOAD=true."
+            )
+
         head = model.blocks[5]
         if hasattr(head, "proj"):
             head.proj = nn.Identity()
@@ -57,13 +76,11 @@ class X3DFeatureExtractor(nn.Module):
             proj_seq = list(head.output_pool.children())
             head.output_pool = nn.Sequential(*proj_seq[:-1]) if len(proj_seq) > 1 else nn.Identity()
         else:
-            # Fallback: find and replace any Linear in the head
             for name, child in head.named_children():
                 if isinstance(child, nn.Linear):
                     setattr(head, name, nn.Identity())
                     break
 
-        # Remove Softmax activation -- without this, features collapse to ~1/2048
         if hasattr(head, "activation"):
             head.activation = nn.Identity()
 
@@ -71,32 +88,11 @@ class X3DFeatureExtractor(nn.Module):
         print("[x3d_model] X3D-M ready. Output dim: 2048")
 
     def forward(self, x):
-        """
-        Args:
-            x : (B, C, T, H, W) float32, ImageNet-normalised, T=16, H=W=224
-        Returns:
-            feats : (B, 2048) float32
-        """
         feats = self.backbone(x)
-
-        # Squeeze any leftover spatial/temporal dims, e.g. (B, 2048, 1, 1, 1)
         if feats.dim() > 2:
             feats = feats.flatten(1)
+        return feats
 
-        return feats  # (B, 2048)
 
-
-def load_x3d_pretrained(device='cuda'):
-    """
-    Factory function used by stage2_extract_features.py.
-
-    Usage:
-        from x3d_model import load_x3d_pretrained
-        model = load_x3d_pretrained(device='cuda')
-        model.eval()
-        # model(batch) -> (B, 2048)
-
-    Weights are downloaded automatically from torch.hub (~130 MB,
-    cached in ~/.cache/torch/hub/).
-    """
+def load_x3d_pretrained(device: str = "cuda"):
     return X3DFeatureExtractor(device=device)

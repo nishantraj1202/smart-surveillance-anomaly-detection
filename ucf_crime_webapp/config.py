@@ -11,11 +11,17 @@ BASE_DIR = Path("")
 
 # Model checkpoint
 CHECKPOINT_PATH = BASE_DIR / "outputs" / "stage3" / "checkpoints" / "best_model.pt"
+X3D_CHECKPOINT_PATH = Path(
+    os.environ.get(
+        "X3D_CHECKPOINT_PATH",
+        str(BASE_DIR / "models" / "X3D_M.pyth"),
+    )
+)
 
 # Device configuration
 # Set USE_GPU = True if a CUDA-capable GPU is available on this machine.
 # The app will fall back to CPU automatically if CUDA is not found even when True.
-USE_GPU = True
+USE_GPU = os.environ.get("USE_GPU", "true").lower() == "true"
 
 # X3D-M feature extraction
 # Keep chunk_size low on CPU to avoid RAM exhaustion.
