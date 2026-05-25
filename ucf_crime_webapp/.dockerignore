@@ -1,0 +1,19 @@
+.venv
+__pycache__
+*.pyc
+temp
+.git
+New folder
+README.md
+package-lock.json
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.DS_Store
+
+outputs/*
+!outputs/stage3/
+outputs/stage3/*
+!outputs/stage3/checkpoints/
+outputs/stage3/checkpoints/*
+!outputs/stage3/checkpoints/best_model.pt
